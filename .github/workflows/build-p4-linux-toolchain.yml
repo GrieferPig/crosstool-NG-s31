@@ -1,0 +1,179 @@
+name: Build ESP32-P4 Linux toolchain
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional GitHub release tag to create (e.g. esp32p4-linux-gcc-15.2.0-1)
+        required: false
+        default: "esp32p4-linux-gcc-15.2.0-1"
+  push:
+    branches:
+      - esp-1.28.x
+    paths:
+      - .github/workflows/build-p4-linux-toolchain.yml
+      - samples/riscv32-esp-p4-linux-musl/**
+
+permissions:
+  contents: write
+
+concurrency:
+  group: p4-linux-toolchain-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out crosstool-NG
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check out Espressif binutils wrappers
+        uses: actions/checkout@v4
+        with:
+          repository: espressif/esp-toolchain-bin-wrappers
+          ref: d8844fa7d904aefcb9484ff3a37f4f5c476321f6
+          path: esp-toolchain-bin-wrappers
+
+      - name: Check out ESP32-P4 Linux kernel
+        uses: actions/checkout@v4
+        with:
+          repository: GrieferPig/linux-esp32-s31
+          ref: v6.18-esp32-s31
+          path: linux-esp32-s31
+
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf automake bison flex gawk gperf help2man libncurses-dev \
+            libtool-bin meson ninja-build patch rsync texinfo unzip wget \
+            xz-utils zstd
+
+      - name: Build crosstool-NG
+        run: |
+          ./bootstrap
+          ./configure --enable-local
+          make -j"$(nproc)"
+
+      - name: Prepare ESP32-P4 configuration
+        run: |
+          sed \
+            -e "s|^CT_PREFIX_DIR=.*|CT_PREFIX_DIR=\"${GITHUB_WORKSPACE}/x-tools/riscv32-esp-linux-musl\"|" \
+            -e "s|^CT_LINUX_CUSTOM_LOCATION=.*|CT_LINUX_CUSTOM_LOCATION=\"${GITHUB_WORKSPACE}/linux-esp32-s31\"|" \
+            -e "s|^CT_BINUTILS_ESP32P4_BIN_WRAPPERS_LOCATION=.*|CT_BINUTILS_ESP32P4_BIN_WRAPPERS_LOCATION=\"${GITHUB_WORKSPACE}/esp-toolchain-bin-wrappers/gnu-riscv-binutils\"|" \
+            -e 's|^CT_ARCH_ARCH=.*|CT_ARCH_ARCH="rv32imac_zicsr_zifencei"|' \
+            -e 's|^CT_TARGET_CFLAGS=.*|CT_TARGET_CFLAGS="-fPIC"|' \
+            -e '/^CT_INSTALL_LICENSES=/d' \
+            -e '/^# CT_INSTALL_LICENSES is not set$/d' \
+            samples/riscv32-esp-p4-linux-musl/crosstool.config > p4-linux.config
+          printf '%s\n' '# CT_INSTALL_LICENSES is not set' 'CT_LINUX_SRC_CUSTOM=y' \
+            "CT_LINUX_CUSTOM_LOCATION=\"${GITHUB_WORKSPACE}/linux-esp32-s31\"" >> p4-linux.config
+          ./ct-ng defconfig DEFCONFIG="${GITHUB_WORKSPACE}/p4-linux.config"
+          sed -i \
+            -e 's/^CT_LOG_PROGRESS_BAR=y/# CT_LOG_PROGRESS_BAR is not set/' \
+            -e "s|^CT_LOCAL_TARBALLS_DIR=.*|CT_LOCAL_TARBALLS_DIR=\"${GITHUB_WORKSPACE}/src\"|" \
+            .config
+          grep -q '^CT_ARCH_ARCH="rv32imac_zicsr_zifencei"$' .config
+          grep -q '^CT_TARGET_CFLAGS="-fPIC"$' .config
+          grep -q '^CT_MUSL_VERSION="1.2.5"$' .config
+          grep -q '^# CT_INSTALL_LICENSES is not set$' .config
+
+      - name: Seed musl release tarball
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/src"
+          wget --tries=5 --timeout=30 \
+            https://sources.buildroot.net/musl/musl-1.2.5.tar.gz \
+            -O "${GITHUB_WORKSPACE}/src/musl-1.2.5.tar.gz"
+
+      - name: Build ESP32-P4 Linux toolchain
+        run: ./ct-ng build."$(nproc)"
+
+      - name: Verify generated toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="${GITHUB_WORKSPACE}/x-tools/riscv32-esp-linux-musl"
+          target="riscv32-esp-linux-musl"
+          gcc="${prefix}/bin/${target}-gcc"
+          gxx="${prefix}/bin/${target}-g++"
+          readelf="${prefix}/bin/${target}-readelf"
+          libc="${prefix}/${target}/sysroot/usr/lib/libc.a"
+
+          "${gcc}" --version | tee toolchain-version.txt
+          ! grep -q 'crosstool-NG UNKNOWN' toolchain-version.txt
+
+          "${readelf}" -A "${libc}" | tee libc-attributes.txt
+          grep -q 'Tag_RISCV_arch: "rv32i2p1_m2p0_a2p1_c2p0' libc-attributes.txt
+          for forbidden in _zba _zbb _zbc _zbs _f2p _d2p; do
+            ! grep -q "${forbidden}" libc-attributes.txt
+          done
+
+          cat > pie-test.c <<'EOF'
+          #include <stdio.h>
+          int main(void) { puts("ok"); return 0; }
+          EOF
+          "${gcc}" -Os -fPIE -static-pie -Wl,-z,max-page-size=0x10000 \
+            -Wl,-z,common-page-size=0x10000 pie-test.c -o pie-c-test
+          "${readelf}" -h -l pie-c-test | tee pie-c-headers.txt
+          grep -q 'DYN (Position-Independent Executable file)' pie-c-headers.txt
+          ! grep -q 'INTERP' pie-c-headers.txt
+          grep -q '0x10000' pie-c-headers.txt
+
+          cat > pie-test.cpp <<'EOF'
+          #include <iostream>
+          #include <vector>
+          int main() { std::vector<int> v{1, 2, 3}; std::cout << v.size() << "\n"; return 0; }
+          EOF
+          "${gxx}" -Os -fPIE -static-pie -Wl,-z,max-page-size=0x10000 \
+            -Wl,-z,common-page-size=0x10000 pie-test.cpp -o pie-cpp-test
+          "${readelf}" -h -l pie-cpp-test | tee pie-cpp-headers.txt
+          grep -q 'DYN (Position-Independent Executable file)' pie-cpp-headers.txt
+          ! grep -q 'INTERP' pie-cpp-headers.txt
+          grep -q '0x10000' pie-cpp-headers.txt
+
+          cat > p4-kernel-flag-test.c <<'EOF'
+          int add_one(int x) { return x + 1; }
+          EOF
+          "${gcc}" -Os -mno-cm-push-reverse -mno-cm-popret \
+            -march=rv32imafc_zcb_zcmp_zcmt_zicntr_zihpm_zicsr_zifencei \
+            -mabi=ilp32 -c p4-kernel-flag-test.c -o p4-kernel-flag-test.o
+
+      - name: Package toolchain
+        run: |
+          prefix="${GITHUB_WORKSPACE}/x-tools/riscv32-esp-linux-musl"
+          mkdir -p package-metadata artifact
+          cp .config package-metadata/crosstool-ng.config
+          cp toolchain-version.txt libc-attributes.txt package-metadata/
+          tar -cJf artifact/riscv32-esp-p4-linux-musl.tar.xz \
+            -C "${prefix}" . \
+            -C "${GITHUB_WORKSPACE}/package-metadata" .
+          cd artifact
+          sha256sum riscv32-esp-p4-linux-musl.tar.xz \
+            > riscv32-esp-p4-linux-musl.tar.xz.sha256
+          sha256sum --check riscv32-esp-p4-linux-musl.tar.xz.sha256
+
+      - name: Upload ESP32-P4 Linux toolchain
+        uses: actions/upload-artifact@v4
+        with:
+          name: riscv32-esp-p4-linux-musl-${{ github.sha }}
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish release
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            artifact/riscv32-esp-p4-linux-musl.tar.xz \
+            artifact/riscv32-esp-p4-linux-musl.tar.xz.sha256 \
+            --target "${{ github.sha }}" \
+            --title "ESP32-P4 Linux toolchain ${RELEASE_TAG}" \
+            --notes "Prebuilt ESP32-P4 Linux musl GCC 15.2.0 toolchain (rv32imac_zicsr_zifencei, ilp32, -fPIC target libs for static-pie, Linux 6.18 headers)."
